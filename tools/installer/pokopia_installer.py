@@ -19,14 +19,15 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 
-APP_VERSION = "2.6.1"
+APP_VERSION = "3.0.0"
 GAME_TITLE_ID = 0x0400A3A01EE4C000
 GAME_TITLE_ID_HEX = f"{GAME_TITLE_ID:016X}"
-NUP_UPDATE_VERSION = 655360
-PACKAGE_NAME = "Pokemon-Pokopia-PT-BR-v2.6.1.zip"
+GAME_VERSION = "3.0.0"
+NUP_GAME_VERSION = 0
+PACKAGE_NAME = "Pokemon-Pokopia-PT-BR-v3.0.0.zip"
 PACKAGE_URL = (
     "https://github.com/LucianoNeo/pokemon-pokopia-pt-br/releases/download/"
-    "v2.6.1/Pokemon-Pokopia-PT-BR-v2.6.1.zip"
+    "v3.0.0/Pokemon-Pokopia-PT-BR-v3.0.0.zip"
 )
 
 ROMFS_FILES = (
@@ -36,12 +37,30 @@ ROMFS_FILES = (
     "motor_asset_re/KIDS_PLATFORM_OUNCE/0x4b13d561.fdata",
 )
 
-# The index and asset sizes distinguish the two supported game updates.
-VERSIONS = {
-    "2.0.1": {
-        "update_id": "655360",
-        "nup_version": NUP_UPDATE_VERSION,
-    },
+# A Rev. 3.0.0 translation must only be installed on game v3.0.0.
+SUPPORTED_GAME_VERSIONS = (GAME_VERSION,)
+
+# Exact source signatures from the v3.0.0 base game NUP, plus this release's
+# translated signatures. This refuses the older 2.0.1/2.0.1a RomFS files.
+SOURCE_FILE_SIGNATURES = {
+    "LD_C0_R.BIN": (281570304, "bd6ca42dca25e346c79c07550695667128818c86140ab930c15049ec3ee5e5e6"),
+    "LI_C0_R.IDX": (412704, "eca718fc01ded049d49aee399ce21fa3df8b5f9f77fed9040da9132d6817f4ce"),
+    "motor_asset_re/KIDS_PLATFORM_OUNCE/root.rdb": (
+        6156592, "5001a50d6c5e82275a2a131e97d787898087badadce2df2c7bb277625d05a960"
+    ),
+    "motor_asset_re/KIDS_PLATFORM_OUNCE/0x4b13d561.fdata": (
+        264309, "61ec376dc272d65c21dc93d8e91502b796d81e6ddcaae564670340485da197da"
+    ),
+}
+TRANSLATED_FILE_SIGNATURES = {
+    "LD_C0_R.BIN": (289113472, "2dd97bc4fb1e27ce088f05f36e568fd4df3af82cd4ad795cbfaeb5d2bf011ad8"),
+    "LI_C0_R.IDX": (412704, "f1542d7b38ee5d9f6c138bc362f445106a5921ee6af11aebad278170268c8bde"),
+    "motor_asset_re/KIDS_PLATFORM_OUNCE/root.rdb": (
+        6156592, "93afa2a98ce667c45173b0ef3835929770d4f77459ba0cb57463142f947b0e6a"
+    ),
+    "motor_asset_re/KIDS_PLATFORM_OUNCE/0x4b13d561.fdata": (
+        25305840, "b5a6fda5ac1a09b9479539bdd90dc3e17b357b853cc39184e3004beedce120c4"
+    ),
 }
 
 NUP_MAGIC = b"NUP\x01"
@@ -52,12 +71,51 @@ NUP_PACKAGE = struct.Struct("<QIIIIBBHIQI20x")
 NUP_DIRECTORY = struct.Struct("<IIIIQ")
 NUP_FILE = struct.Struct("<IIQQQ32sBBH12x")
 NUP_NO_DIR = 0xFFFFFFFF
-NUP_KIND_UPDATE = 1
+NUP_KIND_BASE = 0
 NUP_EXTENT_ALIGNMENT = 16
 
 
 def _align(value: int, alignment: int) -> int:
     return (value + alignment - 1) & ~(alignment - 1)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while True:
+            block = source.read(1024 * 1024)
+            if not block:
+                return digest.hexdigest()
+            digest.update(block)
+
+
+def _is_known_file_signature(relative: str, size: int, digest: str) -> bool:
+    return any(
+        size == expected_size and digest.casefold() == expected_hash
+        for expected_size, expected_hash in (
+            SOURCE_FILE_SIGNATURES[relative],
+            TRANSLATED_FILE_SIGNATURES[relative],
+        )
+    )
+
+
+def _matches_romfs_signature(path: Path, relative: str) -> bool:
+    size = path.stat().st_size
+    allowed_sizes = {
+        SOURCE_FILE_SIGNATURES[relative][0],
+        TRANSLATED_FILE_SIGNATURES[relative][0],
+    }
+    if size not in allowed_sizes:
+        return False
+    return _is_known_file_signature(relative, size, _sha256_file(path))
+
+
+def _matches_translation_signature(path: Path, relative: str) -> bool:
+    expected_size, expected_hash = TRANSLATED_FILE_SIGNATURES[relative]
+    return (
+        path.stat().st_size == expected_size
+        and _sha256_file(path) == expected_hash
+    )
 
 
 def read_nup_layout(path: Path) -> dict:
@@ -207,12 +265,15 @@ def nup_file_index(layout: dict, package: dict, relative: str) -> int:
 
 
 def inspect_nup(path: Path, layout: dict | None = None) -> dict:
-    """Recognize the supported Pokopia update package inside an NUP container."""
+    """Recognize the exact v3.0.0 base game package inside an NUP container."""
     layout = layout or read_nup_layout(path)
     candidates = []
-    observed_versions = []
+    found_game_package = False
     for package in layout["packages"]:
-        if package["title_id"] != GAME_TITLE_ID or package["kind"] != NUP_KIND_UPDATE:
+        if package["title_id"] != GAME_TITLE_ID or package["kind"] != NUP_KIND_BASE:
+            continue
+        found_game_package = True
+        if package["version"] != NUP_GAME_VERSION:
             continue
         indexes = {}
         try:
@@ -220,26 +281,31 @@ def inspect_nup(path: Path, layout: dict | None = None) -> dict:
                 indexes[relative] = nup_file_index(layout, package, relative)
         except ValueError:
             continue
-        if package["version"] == NUP_UPDATE_VERSION:
-            candidates.append((package, indexes))
-        else:
-            observed_versions.append(package["version"])
-    if len(candidates) != 1:
-        if not candidates and observed_versions:
-            versions = ", ".join(str(value) for value in observed_versions)
-            raise ValueError(
-                "Encontrei os arquivos de Pokopia no NUP, mas a versão do update "
-                f"não é a 2.0.1 (update 655360). Versões encontradas: {versions}."
+        if all(
+            _is_known_file_signature(
+                relative,
+                layout["files"][indexes[relative]]["size"],
+                layout["files"][indexes[relative]]["sha256"].hex(),
             )
+            for relative in ROMFS_FILES
+        ):
+            candidates.append((package, indexes))
+    if len(candidates) != 1:
         if len(candidates) > 1:
-            raise ValueError("O NUP contém mais de um update 2.0.1 compatível.")
+            raise ValueError("O NUP contém mais de um pacote base v3.0.0 compatível.")
+        if found_game_package:
+            raise ValueError(
+                "Encontrei um pacote base de Pokémon Pokopia no NUP, mas os arquivos "
+                "não correspondem à versão 3.0.0. A Rev. 3.0.0 funciona somente com "
+                "o jogo v3.0.0."
+            )
         raise ValueError(
-            "O NUP não contém o update de Pokémon Pokopia 2.0.1 "
-            "(título 0400A3A01EE4C000, update 655360)."
+            "O NUP não contém o pacote base de Pokémon Pokopia v3.0.0 "
+            "(título 0400A3A01EE4C000)."
         )
     package, indexes = candidates[0]
     return {
-        "mode": "nup", "version": "2.0.1", "path": path.resolve(),
+        "mode": "nup", "version": GAME_VERSION, "path": path.resolve(),
         "nup_package_index": package["index"], "nup_file_indexes": indexes,
     }
 
@@ -275,7 +341,7 @@ def inspect_nsp(path: Path) -> dict:
                 has_nca = True
         if not has_nca:
             raise ValueError("O NSP não contém arquivos NCA.")
-    return {"mode": "nsp_mod", "version": "2.0.1", "path": path.resolve()}
+    return {"mode": "nsp_mod", "version": GAME_VERSION, "path": path.resolve()}
 
 IGNORED_DIRS = {
     ".git",
@@ -292,22 +358,21 @@ IGNORED_DIRS = {
 
 
 def inspect_romfs(path: Path) -> dict | None:
-    """Return a supported version when all expected RomFS filenames exist."""
+    """Identify v3.0.0 only when all four RomFS files match known signatures."""
     paths = {relative: path / Path(relative) for relative in ROMFS_FILES}
     if not all(candidate.is_file() for candidate in paths.values()):
         return None
 
-    for version, signature in VERSIONS.items():
-        return {
-            "version": version,
-            "update_id": signature["update_id"],
-            "path": path.resolve(),
-        }
-    return None
+    if not all(_matches_romfs_signature(paths[relative], relative) for relative in ROMFS_FILES):
+        return None
+    return {
+        "version": GAME_VERSION,
+        "path": path.resolve(),
+    }
 
 
 def find_romfs(selected: Path) -> list[dict]:
-    """Find supported romfs folders below a selected game/update directory."""
+    """Find v3.0.0 RomFS folders below a selected game directory."""
     selected = selected.resolve()
     found: dict[str, dict] = {}
 
@@ -391,29 +456,43 @@ class FolderPackage:
 
 
 def is_valid_bundled_package(root: Path) -> bool:
-    """Accept a bundled payload when its expected files are present."""
+    """Accept bundled files only when they match the v3.0.0 translation."""
     found_version = False
-    for version in VERSIONS:
+    for version in SUPPORTED_GAME_VERSIONS:
         romfs = root / version / "romfs"
         if not romfs.exists():
             continue
         found_version = True
-        if not all((romfs / Path(relative)).is_file() for relative in ROMFS_FILES):
+        if not all(
+            (romfs / Path(relative)).is_file()
+            and _matches_translation_signature(romfs / Path(relative), relative)
+            for relative in ROMFS_FILES
+        ):
             return False
     return found_version
 
 
 def is_valid_zip_package(path: Path) -> bool:
-    """Verify that the ZIP contains each expected payload file exactly once."""
+    """Verify the ZIP contains the exact v3.0.0 translation payload."""
     try:
         with zipfile.ZipFile(path) as archive:
             names = archive.namelist()
-            for version in VERSIONS:
+            for version in SUPPORTED_GAME_VERSIONS:
                 for relative in ROMFS_FILES:
                     member = f"{version}/romfs/{relative}"
                     if names.count(member) != 1:
                         return False
-                    if archive.getinfo(member).file_size <= 0:
+                    expected_size, expected_hash = TRANSLATED_FILE_SIGNATURES[relative]
+                    if archive.getinfo(member).file_size != expected_size:
+                        return False
+                    digest = hashlib.sha256()
+                    with archive.open(member, "r") as source:
+                        while True:
+                            block = source.read(1024 * 1024)
+                            if not block:
+                                break
+                            digest.update(block)
+                    if digest.hexdigest() != expected_hash:
                         return False
     except (OSError, ValueError, zipfile.BadZipFile, KeyError, RuntimeError, EOFError):
         return False
@@ -457,8 +536,8 @@ class Installer:
         ttk.Label(
             frame,
             text=(
-                "Escolha uma pasta do jogo/update ou um arquivo NSP/NUP. "
-                "O instalador reconhece a tradução da versão 2.0.1."
+                "Esta Rev. 3.0.0 funciona somente com Pokémon Pokopia v3.0.0. "
+                "Selecione a pasta RomFS ou um arquivo NSP/NUP dessa versão."
             ),
             wraplength=770,
             justify="left",
@@ -533,7 +612,7 @@ class Installer:
 
     def choose_folder(self) -> None:
         folder = filedialog.askdirectory(
-            title="Selecione a pasta do jogo, do update ou de romfs",
+            title="Selecione a pasta do jogo v3.0.0 ou de romfs",
             mustexist=True,
             parent=self.root,
         )
@@ -604,14 +683,16 @@ class Installer:
         if not results:
             self.status_label.configure(
                 text=(
-                    "Não encontrei um update compatível. Selecione a pasta romfs "
-                    "ou a pasta do update que contenha LD_C0_R.BIN, LI_C0_R.IDX "
-                    "e os arquivos motor_asset_re, ou escolha um arquivo .NSP/.NUP."
+                    "Não encontrei arquivos compatíveis com o jogo v3.0.0. "
+                    "A Rev. 3.0.0 não funciona com versões anteriores ou diferentes."
                 )
             )
             ttk.Label(
                 self.list_frame,
-                text="Nenhuma instalação compatível com a tradução 2.0.1 foi reconhecida.",
+                text=(
+                    "Nenhum RomFS ou pacote NUP v3.0.0 foi reconhecido. "
+                    "A versão de um NSP criptografado não pode ser verificada."
+                ),
                 wraplength=660,
                 justify="left",
             ).pack(anchor="w")
@@ -622,19 +703,19 @@ class Installer:
             if candidate.get("mode") == "nsp_mod":
                 status = (
                     "NSP reconhecido. O instalador criará um mod LayeredFS para "
-                    "Pokopia 2.0.1; a versão interna do NSP criptografado não pode "
-                    "ser lida aqui."
+                    "Pokopia v3.0.0. A versão interna do NSP criptografado não pode "
+                    "ser verificada; confirme antes de continuar."
                 )
             elif candidate.get("mode") == "nup":
-                status = "Pokémon Pokopia 2.0.1 reconhecido dentro do NUP."
+                status = "Pokémon Pokopia v3.0.0 reconhecido dentro do NUP."
             else:
                 status = f"Versão identificada: {candidate['version']}."
             self.status_label.configure(text=status)
         else:
             self.status_label.configure(
                 text=(
-                    f"Encontrei {len(results)} pastas de update compatíveis. "
-                    "Marque a(s) versão(ões) em que deseja instalar."
+                    f"Encontrei {len(results)} pastas do jogo v3.0.0. "
+                    "Marque onde deseja instalar."
                 )
             )
 
@@ -645,14 +726,14 @@ class Installer:
             row = ttk.Frame(self.list_frame)
             row.pack(fill="x", pady=3)
             if candidate.get("mode") == "nup":
-                description = f"Pokémon Pokopia {version} — arquivo NUP (update 655360)"
+                description = f"Pokémon Pokopia v{version} — arquivo NUP (jogo base)"
             elif candidate.get("mode") == "nsp_mod":
-                description = f"Pokémon Pokopia {version} — NSP; instalação como mod LayeredFS"
-            else:
                 description = (
-                    f"Pokémon Pokopia {version} "
-                    f"(update {candidate['update_id']})"
+                    f"NSP — versão não verificável; use somente com Pokémon Pokopia v{version} "
+                    "(mod LayeredFS)"
                 )
+            else:
+                description = f"Pokémon Pokopia v{version} (RomFS do jogo base)"
             check = ttk.Checkbutton(
                 row,
                 text=description,
@@ -723,9 +804,10 @@ class Installer:
                 if not messagebox.askyesno(
                     "Instalação de NSP como mod",
                     "O NSP contém arquivos NCA criptografados e permanecerá intacto. "
-                    "A tradução será instalada como mod LayeredFS do Eglantine para "
-                    "Pokémon Pokopia 2.0.1.\n\n"
-                    "Continuar e escolher a pasta user do Eglantine?",
+                    "Não é possível confirmar a versão do jogo a partir deste arquivo. "
+                    "A Rev. 3.0.0 funciona somente com Pokémon Pokopia v3.0.0. "
+                    "Confirme que este NSP é da versão 3.0.0 antes de continuar.\n\n"
+                    "Instalar como mod LayeredFS do Eglantine?",
                     parent=self.root,
                 ):
                     return
@@ -1072,7 +1154,7 @@ class Installer:
             / "PokemonPokopiaPTBR"
             / "backups"
             / stamp
-            / f"2.0.1-layeredfs-{target_key}"
+            / f"{GAME_VERSION}-layeredfs-{target_key}"
         )
         replaced: list[str] = []
         try:
@@ -1153,18 +1235,17 @@ class Installer:
 
     @staticmethod
     def _file_sha256(path: Path) -> bytes:
-        digest = hashlib.sha256()
-        with path.open("rb") as source:
-            while True:
-                block = source.read(1024 * 1024)
-                if not block:
-                    return digest.digest()
-                digest.update(block)
+        return bytes.fromhex(_sha256_file(path))
 
     def apply_patch(self, archive: zipfile.ZipFile, target: dict) -> Path | None:
         version = target["version"]
         romfs = Path(target["path"])
-        signature = VERSIONS[version]
+        current = inspect_romfs(romfs)
+        if current is None or current["version"] != GAME_VERSION:
+            raise ValueError(
+                "Os arquivos da pasta selecionada não correspondem ao jogo v3.0.0. "
+                "A Rev. 3.0.0 não pode ser aplicada nesta versão."
+            )
         member_names = {
             relative: f"{version}/romfs/{relative}" for relative in ROMFS_FILES
         }
@@ -1205,7 +1286,6 @@ class Installer:
         manifest = {
             "installer_version": APP_VERSION,
             "game_version": version,
-            "update_id": signature["update_id"],
             "romfs_path": str(romfs),
             "created_at": datetime.now().astimezone().isoformat(),
             "files": list(ROMFS_FILES),
